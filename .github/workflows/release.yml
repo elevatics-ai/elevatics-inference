@@ -1,0 +1,227 @@
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: elevatics ${{ steps.meta.outputs.tag }}
+          draft: false
+          prerelease: false
+          body: |
+            Test builds for Linux, macOS, Windows, Android, and iOS.
+
+            - Linux: install the `.deb` or `.rpm`, or run the `.AppImage`.
+            - macOS: open the `.dmg`. The app is ad-hoc signed so it can be launched without an Apple certificate. If macOS blocks it, right-click the app and choose Open.
+            - Windows: run the `.exe` or `.msi`. SmartScreen may warn on the first launch.
+            - Android: download the arm64 `.apk`, allow installs from unknown sources, and install it. This package is signed with the Android debug key for sideloading.
+            - iOS: `elevatics-ios-unsigned.ipa` is an unsigned device build. iOS will not install it until you resign it with your Apple ID in Sideloadly, AltStore, or Xcode.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-desktop:
+    needs: prepare
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: "--target aarch64-apple-darwin"
+          - platform: macos-latest
+            args: "--target x86_64-apple-darwin"
+          - platform: ubuntu-22.04
+            args: ""
+          - platform: windows-latest
+            args: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build and upload
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseName: elevatics ${{ needs.prepare.outputs.tag }}
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
+          retryAttempts: 2
+
+  publish-android:
+    needs: prepare
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r29
+          link-to-sdk: true
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize Android project
+        run: npm run tauri android init -- --ci --skip-targets-install
+        env:
+          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+
+      - name: Build and upload
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        with:
+          mobile: android
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseName: elevatics ${{ needs.prepare.outputs.tag }}
+          releaseDraft: false
+          prerelease: false
+          args: "--debug --apk --target aarch64 --ci"
+          retryAttempts: 2
+
+  publish-ios:
+    needs: prepare
+    permissions:
+      contents: write
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize iOS project
+        run: npm run tauri ios init -- --ci --skip-targets-install
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build unsigned iOS app
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/node_modules/.bin:$HOME/.cargo/bin:$PATH"
+          project=$(find src-tauri/gen/apple -name '*.xcodeproj' -maxdepth 2 | head -n 1)
+          scheme=$(xcodebuild -project "$project" -list -json | python3 -c 'import json,sys; schemes=json.load(sys.stdin)["project"]["schemes"]; print(next(s for s in schemes if s.endswith("_iOS")))')
+          xcodebuild \
+            -project "$project" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/ios" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+          app=$(find "$RUNNER_TEMP/ios/Build/Products" -name '*.app' -type d | head -n 1)
+          stage="$RUNNER_TEMP/ipa/Payload"
+          mkdir -p "$stage"
+          cp -R "$app" "$stage/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/elevatics-ios-unsigned.ipa" Payload)
+
+      - name: Upload iOS package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" elevatics-ios-unsigned.ipa --clobber
